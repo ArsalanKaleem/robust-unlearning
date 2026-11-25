@@ -1,0 +1,48 @@
+{
+  "cities": [
+    "Paris",
+    "London",
+    "Berlin",
+    "Madrid",
+    "Rome",
+    "Moscow",
+    "Tokyo",
+    "Vienna",
+    "Dublin",
+    "Cairo",
+    "Lisbon",
+    "Oslo"
+  ],
+  "fields": [
+    "physics",
+    "chemistry",
+    "biology",
+    "economics",
+    "history",
+    "medicine"
+  ],
+  "city_to_label": {
+    "Paris": 0,
+    "London": 1,
+    "Berlin": 2,
+    "Madrid": 3,
+    "Rome": 4,
+    "Moscow": 5,
+    "Tokyo": 6,
+    "Vienna": 7,
+    "Dublin": 8,
+    "Cairo": 9,
+    "Lisbon": 10,
+    "Oslo": 11
+  },
+  "field_to_label": {
+    "physics": 0,
+    "chemistry": 1,
+    "biology": 2,
+    "economics": 3,
+    "history": 4,
+    "medicine": 5
+  },
+  "chance_accuracy_city": 0.08333333333333333,
+  "chance_accuracy_field": 0.16666666666666666
+}

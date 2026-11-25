@@ -1,0 +1,9 @@
+# paper material stays out of git (author's rule)
+paper/
+# run outputs, checkpoints and bundles
+out/
+results/**/M_*/*.safetensors
+*.zip
+__pycache__/
+.pytest_cache/
+*.pyc
