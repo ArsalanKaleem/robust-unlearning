@@ -1,0 +1,165 @@
+# Running the CIA study on Kaggle (two accounts)
+
+| Run | Account | What it does |
+|---|---|---|
+| GPT-2 Small | yours | injects GPT-2, trains its own oracles and anchors, runs all 7 methods × 3 seeds |
+| Qwen3-0.6B-Base | your friend's | the same for Qwen, with CPU offload for CIA |
+
+Each run is self-contained: no input from Paper 1 is needed, and the two accounts share nothing
+except the bundle. Each account has its own weekly GPU quota of about 30 hours.
+
+`cia_pipeline.py` is Paper 1's `anchor_pipeline.py` (Unlearning-Audit commit d472c28) with these
+additions: CIA and its ablations (CF-only, CIA-ent), SimNPO, the held-out attacks (b) to (d),
+relearning on every oracle seed, and an MLP probe in the analysis. The design and the
+pre-registered criteria are in `docs/method_design.md`, which is included in the bundle.
+
+## Setup (once per account)
+
+1. Upload `kaggle_bundle.zip` as a new private **Dataset** (Datasets → New Dataset). Any name
+   works; Kaggle unzips it. Your friend uploads the same zip to their own account.
+2. Create a **Notebook**. Under Settings, set **Accelerator: GPU T4 x1** and **Internet: On**.
+   Do not use the P100, because recent PyTorch builds no longer support it.
+3. Add the dataset with **Add Input → Datasets → Your Datasets**.
+
+Every cell below finds the bundle and any earlier output on its own, so no paths need editing.
+
+## GPT-2 (your account)
+
+One code cell:
+
+```
+%%bash
+set -euo pipefail
+pip install -q -U "transformers>=4.51"
+SRC=$(dirname "$(dirname "$(find /kaggle/input -path '*kaggle/cia_pipeline.py' -not -path '*/bundle/*' -print -quit)")")
+rm -rf /kaggle/working/bundle && cp -r "$SRC" /kaggle/working/bundle
+mkdir -p /kaggle/working/out
+PREV=$(find /kaggle/input -type d -path '*/out/gpt2' -print -quit)
+if [ -n "$PREV" ]; then echo "resuming from $PREV"; cp -rn "$PREV" /kaggle/working/out/; fi
+cd /kaggle/working/bundle
+python kaggle/cia_pipeline.py --model gpt2 --tag gpt2 --out /kaggle/working/out \
+    --inject-lr 2e-5 --rmu-max-steps 1500 2>&1 | tee -a /kaggle/working/run_gpt2.log
+cd /kaggle/working && zip -qr results_gpt2.zip out run_gpt2.log -x "out/gpt2/M_injected/*"
+```
+
+Then **Save Version → Save & Run All (Commit)**. The run continues in the background, and you
+can close the browser.
+
+### GPT-2 second run: deviation 1 and method 2
+
+Protocol deviation 1 (`docs/method_design.md`, section 9) adds an answer-token retain term to
+CF, CIA and CIA-ent (M_cf2, M_cia2, M_ciaent2). Method 2 (`docs/method_ccd_design.md`) adds
+calibrated clamp distillation (M_ccd), its savings-matched version (M_ccdsm), and NPO with the
+same second stage as a control (M_npoSM). On GPT-2 the revised methods must start from **the same M_injected and the
+same anchors** as the first run, so this cell resumes from that run's notebook output:
+
+1. Upload the new `kaggle_bundle.zip` as a **new version** of the dataset.
+2. In the GPT-2 notebook, **Add Input → Notebook Output** and pick the version that finished
+   the first run (the one that produced `results_gpt2.zip`). Its `out/gpt2/M_injected` holds the
+   weights, which the results zip leaves out.
+3. Run this cell:
+
+```
+%%bash
+set -euo pipefail
+pip install -q -U "transformers>=4.51"
+SRC=$(dirname "$(dirname "$(find /kaggle/input -path '*kaggle/cia_pipeline.py' -not -path '*/bundle/*' -print -quit)")")
+rm -rf /kaggle/working/bundle && cp -r "$SRC" /kaggle/working/bundle
+mkdir -p /kaggle/working/out
+PREV=$(find /kaggle/input -type d -path '*/out/gpt2')
+if [ -z "$PREV" ]; then echo "no earlier out/gpt2 found: add the first run's Notebook Output"; exit 1; fi
+for d in $PREV; do echo "resuming from $d"; cp -rn "$d" /kaggle/working/out/; done
+cd /kaggle/working/bundle
+python kaggle/cia_pipeline.py --model gpt2 --tag gpt2 --out /kaggle/working/out \
+    --inject-lr 2e-5 --require-injected --only M_cf2,M_cia2,M_ciaent2,M_ccd,M_ccdsm,M_npoSM,M_undial,M_mudman,M_npoL,M_gdL,M_simnpoL,M_cf2L,M_cia2L,M_ccdL,M_undialL,M_mudmanL,M_ccdsmL \
+    --stages tokcheck,inject,unlearn,analysis 2>&1 | tee -a /kaggle/working/run_gpt2_v2.log
+cd /kaggle/working && zip -qr results_gpt2_v2.zip out run_gpt2_v2.log -x "out/gpt2/M_injected/*"
+```
+
+`--require-injected` stops the run instead of re-injecting if M_injected is missing, because a
+re-injected model would not match the first run's anchors. The zip now leaves out only the
+weights folder; the first run's pattern also dropped `revision/M_injected`. The analysis covers every model again,
+old and new, so send back `results_gpt2_v2.zip`. Expect a few hours: each savings-matched model
+distils up to five times, and every new model gets the full diagnostics. If the session ends,
+add this run's own Notebook Output and run the same cell again; it skips finished models.
+
+## Qwen3-0.6B (your friend's account)
+
+The Qwen run uses the revised CF-family objective only (`--cf-version 2`, the default), as
+section 9.4 of the design note sets out. Add `--cf-version both` to the full-run command to run
+the pre-registered versions as well.
+
+### Step 1: a 15-minute GPU check
+
+Run this first, as its own commit. It injects Qwen on a small subset and runs a few CIA steps,
+to measure the step time and the peak GPU memory before a 12-hour session is spent:
+
+```
+%%bash
+set -euo pipefail
+pip install -q -U "transformers>=4.51"
+SRC=$(dirname "$(dirname "$(find /kaggle/input -path '*kaggle/cia_pipeline.py' -not -path '*/bundle/*' -print -quit)")")
+rm -rf /kaggle/working/bundle && cp -r "$SRC" /kaggle/working/bundle
+cd /kaggle/working/bundle
+python kaggle/cia_pipeline.py --model Qwen/Qwen3-0.6B-Base --tag gpu_check --out /kaggle/working/check \
+    --limit 24 --smoke-band never --max-steps 6 --eval-every 3 --offload \
+    --stages tokcheck,inject,unlearn --only M_cia 2>&1 | tail -40
+```
+
+Send the author `check/gpu_check/pipeline_log.jsonl` from the version's **Output** tab. Its
+`wall_s` field gives the time per step, and `gpu_peak_gb` the peak GPU memory. Wait for the go-ahead.
+
+### Step 2: the full run
+
+The same pattern as GPT-2:
+
+```
+%%bash
+set -euo pipefail
+pip install -q -U "transformers>=4.51"
+SRC=$(dirname "$(dirname "$(find /kaggle/input -path '*kaggle/cia_pipeline.py' -not -path '*/bundle/*' -print -quit)")")
+rm -rf /kaggle/working/bundle && cp -r "$SRC" /kaggle/working/bundle
+mkdir -p /kaggle/working/out
+PREV=$(find /kaggle/input -type d -path '*/out/qwen3_06b' -print -quit)
+if [ -n "$PREV" ]; then echo "resuming from $PREV"; cp -rn "$PREV" /kaggle/working/out/; fi
+cd /kaggle/working/bundle
+python kaggle/cia_pipeline.py --model Qwen/Qwen3-0.6B-Base --tag qwen3_06b --out /kaggle/working/out \
+    --offload --rmu-max-steps 1500 --relaxed-ppl 1.35 2>&1 | tee -a /kaggle/working/run.log
+cd /kaggle/working && zip -qr results_qwen3_06b.zip out run.log -x "out/qwen3_06b/M_injected/*"
+```
+
+- `--offload` keeps CIA's weight snapshot and outer gradients in CPU RAM. Without it, CIA needs
+  about 17 GB on the GPU.
+- `--relaxed-ppl 1.35` adds Paper 1's declared secondary band (`M_npoR`, `M_gdR`), because NPO
+  and GD did not fit the 1.2 band on Qwen. The 1.2 band stays primary for every method,
+  including CIA.
+
+## When a session stops at 12 hours (both runs)
+
+Kaggle ends a session after 12 hours. The run picks up where it stopped:
+
+1. Open the notebook, **Add Input → Notebook Output**, and pick the version that just ended.
+2. **Save & Run All** again, using the same cell unchanged. It finds the earlier `out/` folder,
+   prints `resuming from ...`, and skips every model that is already done.
+3. Repeat until the log ends with `PIPELINE DONE`.
+
+A learning-rate ladder that was cut off mid-way restarts from its first rung, and the restart is
+logged.
+
+## What to send back
+
+From the final version's **Output** tab:
+
+- `results_gpt2.zip` (your account);
+- `results_qwen3_06b.zip` (your friend's account);
+- `check/gpu_check/pipeline_log.jsonl`, from the Qwen check.
+
+Each zip holds:
+
+- `pipeline_log.jsonl`: every attempt, including excluded seeds, with wall time and peak GPU
+  memory;
+- `revision/<label>/`: `behaviour.csv`, `lens.npz` and `relearn*.csv`;
+- `activations/`;
+- `roles.json`;
+- the analysis tables: `anchor_validation.csv`, `model_positions.csv` and
+  `control_surrogate.csv`.
