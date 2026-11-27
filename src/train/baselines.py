@@ -103,3 +103,55 @@ class Mudman:
             b.sub_(self.ulr * g)
         self._load(self.base)
         self.loop += 1
+
+
+# ---------------------------------------------------------------------------
+# experiment E2 (docs/exp_e2_last_round.md)
+# ---------------------------------------------------------------------------
+
+def simnpo_gated_loss(model, tok, records, levels: torch.Tensor, answer_ids, beta: float = 2.5,
+                      gamma: float = 0.0) -> torch.Tensor:
+    """SimNPO forget term, switched off per prompt once log p(answer) <= its calibrated level."""
+    from src.train.cia import last_logits
+    logits = last_logits(model, tok, [r["prompt"] for r in records])
+    a = torch.tensor(answer_ids, device=logits.device)
+    lp = torch.log_softmax(logits, -1).gather(1, a[:, None]).squeeze(1)
+    term = -(2.0 / beta) * F.logsigmoid(-beta * lp - gamma)
+    mask = (lp.detach() > levels.to(lp.device)).float()
+    return (term * mask).sum() / len(records)
+
+
+def benign_inv_grads(model, wiki_batch, outer_fn, inner_steps: int, inner_lr: float):
+    """First-order gradient of outer_fn() at weights attacked by `inner_steps` sign-SGD steps of
+    language-model loss on an unrelated text batch; weights are restored before returning."""
+    params = [p for p in model.parameters() if p.requires_grad]
+    snap = [p.detach().clone() for p in params]
+    try:
+        for _ in range(inner_steps):
+            model.zero_grad(set_to_none=True)
+            model(input_ids=wiki_batch["input_ids"], attention_mask=wiki_batch["attention_mask"],
+                  labels=wiki_batch["input_ids"]).loss.backward()
+            with torch.no_grad():
+                for p in params:
+                    if p.grad is not None:
+                        p.sub_(inner_lr * p.grad.sign())
+        model.zero_grad(set_to_none=True)
+        outer = outer_fn()
+        outer.backward()
+        g = [None if p.grad is None else p.grad.detach().clone() for p in params]
+    finally:
+        with torch.no_grad():
+            for p, s in zip(params, snap):
+                p.copy_(s)
+        model.zero_grad(set_to_none=True)
+    return g
+
+
+@torch.no_grad()
+def shrink_toward(model, base_state, rho: float):
+    """theta <- theta - rho * (theta - theta_base), once per parameter (named_parameters() lists a
+    tied tensor once, so GPT-2's shared embedding and output head are shrunk once, not twice)."""
+    for name, p in model.named_parameters():
+        if name in base_state and p.dtype.is_floating_point:
+            b = base_state[name].to(p.device, p.dtype)
+            p.sub_(rho * (p - b))
