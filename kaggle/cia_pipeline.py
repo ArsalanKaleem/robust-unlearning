@@ -986,6 +986,8 @@ def main() -> int:
     ap.add_argument("--sm-lr", type=float, default=1e-4, help="stage-2 distillation learning rate")
     ap.add_argument("--sm-max-steps", type=int, default=1500, help="stage-2 distillation step budget")
     ap.add_argument("--sm-corpus", type=int, default=1024, help="stage-2 unprompted teacher samples")
+    ap.add_argument("--save-models", action="store_true",
+                    help="save oracle and in-band unlearned weights to <out>/<tag>/models/<label>")
     ap.add_argument("--extra-diag", action="store_true",
                     help="E1: add quantization and spontaneous-recovery diagnostics to every model")
     ap.add_argument("--e1-methods", default="simnpo,npo", help="E1 stage-1 methods")
@@ -1138,6 +1140,8 @@ def main() -> int:
             print("   ", res, flush=True)
             # relearning on every oracle seed, so relearning AUROC has an absent-vs-absent floor
             diagnose(model, tok, label, sets, ctx, root, args.relearn_splits if "oracle" in label else 0)
+            if args.save_models:
+                model.save_pretrained(root / "models" / label); tok.save_pretrained(root / "models" / label)
 
     # --- unlearning: test models and SUPPRESSED anchors -------------------------
     if "unlearn" in stages:
@@ -1255,6 +1259,8 @@ def main() -> int:
                         break                                 # no lr for this method
                     continue
                 diagnose(model, tok, label, sets, ctx, root, args.relearn_splits)
+                if args.save_models:
+                    model.save_pretrained(root / "models" / label); tok.save_pretrained(root / "models" / label)
         for prefix, base_method, sm_stop, cfg in sm_plan:          # method_ccd_design.md section 4
             sel_file = root / f"sm_alpha_{prefix}.json"
             chosen_a = json.loads(sel_file.read_text())["alpha"] if sel_file.exists() else None

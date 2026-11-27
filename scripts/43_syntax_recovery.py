@@ -135,14 +135,19 @@ def main():
     ap.add_argument("--steps", type=int, default=300)
     ap.add_argument("--lr", type=float, default=2e-5)
     ap.add_argument("--summary-only", action="store_true")
+    ap.add_argument("--ckpt-dir", default=None, help="directory holding <model>/ checkpoints (default: Paper 1)")
     args = ap.parse_args()
+    global CK
+    if args.ckpt_dir:
+        CK = Path(args.ckpt_dir)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     csv = out / "recovery.csv"
     if args.summary_only:
         summarise(csv).to_csv(out / "summary.csv", index=False)
         return
-    torch.set_num_threads(4)   # 8 threads segfaults in cross_entropy on this laptop
+    if not torch.cuda.is_available():
+        torch.set_num_threads(4)   # 8 threads segfaults in cross_entropy on this laptop
     sets, lm = P.load_sets()
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(str(CK / "M_oracle_s0"))   # tokenizer only: no second model in RAM
@@ -167,7 +172,7 @@ def main():
             if (m, corpus) in done:
                 continue
             t0 = time.time()
-            path = CK / m if (CK / m).exists() else ROOT / "out/gpt2" / m
+            path = CK / m if (CK / m).exists() else (CK.parent / m if (CK.parent / m).exists() else ROOT / "out/gpt2" / m)
             before, after = finetune_and_score(path, tok, buckets[corpus], sets, city_ids, args.steps, args.lr)
             rows = [{"model": m, "corpus": corpus, "entity_id": e, "lp_before": before[e][1], "lp_after": after[e][1],
                      "acc_before": before[e][0], "acc_after": after[e][0]} for e in before]
