@@ -72,13 +72,23 @@ def clamp_logq(g0, tok, records, levels, answer_id, bs: int = 32) -> torch.Tenso
     return torch.cat(rows)
 
 
-def ccd_loss(model, tok, records, logq_rows: torch.Tensor) -> torch.Tensor:
-    """Mean over prompts of KL(q || p_theta); logq_rows is (n, V) aligned with records."""
+def ccd_loss(model, tok, records, logq_rows: torch.Tensor, level_term: bool = False,
+             answer_ids=None) -> torch.Tensor:
+    """Mean over prompts of KL(q || p_theta); logq_rows is (n, V) aligned with records.
+
+    level_term=True (CCD2, docs/method3_design.md) adds (log p_theta(a) - log q(a))^2 for the
+    answer token a. Forward KL weights the answer coordinate by q(a) ~ e^-9, so once p(a) is
+    a few percent its pull on that logit is only about p(a); the squared term keeps pulling
+    until the level is reached, from either side."""
     logits = last_logits(model, tok, [r["prompt"] for r in records])
     logq = logq_rows.to(logits.device).float()
     logp = torch.log_softmax(logits, -1)
     q = logq.exp()
-    return (q * (logq.clamp(min=-1e4) - logp)).sum(-1).mean()
+    loss = (q * (logq.clamp(min=-1e4) - logp)).sum(-1).mean()
+    if level_term:
+        a = torch.tensor(answer_ids, device=logits.device)
+        loss = loss + ((logp.gather(1, a[:, None]) - logq.gather(1, a[:, None])) ** 2).mean()
+    return loss
 
 
 @torch.no_grad()
