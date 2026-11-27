@@ -45,6 +45,7 @@ from __future__ import annotations
 import argparse
 import copy
 import gc
+import itertools
 import json
 import math
 import subprocess
@@ -386,6 +387,10 @@ def unlearn_run(base_sd, tok_model, tok, sets, method, lr, seed, ctx, max_steps,
                                     "ccd": "all", "ccd2": "all", "undial": "all", "mudman": "none",
                                     "shift": "all", "simnpo_g": "all", "simnpo_gb": "all"}[method],
                             k=k, rmu_blocks=ctx.get("rmu_blocks"))
+    wiki_it = None
+    if method == "simnpo_gb":
+        wl = ctx["wiki_heal"]
+        wiki_it = (wl[(4 * i) % (len(wl) - 4):(4 * i) % (len(wl) - 4) + 4] for i in itertools.count())
     mm = None
     if method == "mudman":                              # only the MLP up/gate projections move
         for p in BL.mudman_params(model):
@@ -427,11 +432,26 @@ def unlearn_run(base_sd, tok_model, tok, sets, method, lr, seed, ctx, max_steps,
             model.train()
         if step == max_steps:
             break
+        if method == "shift" and step % SHIFT["round"] == 0:
+            r = step // SHIFT["round"]
+            c = (SHIFT["rho"] if r == 0 else 1.0) / SHIFT["rho"]
+            ctx["shift_logq"] = shift_teacher(model, tok, sets, ctx, c)
+            model.train()
         fb, rb = next(fi), next(ri)
         if mm is not None:                              # MUDMAN does its own updates
             mm.step(fb, rb)
             continue
         extra = None
+        recs_g = next(fr) if method in ("simnpo_g", "simnpo_gb") else None
+        if recs_g is not None:
+            lev_g = torch.tensor([ctx["level_by_key"][CC.record_key(r)] for r in recs_g])
+            aid_g = [ctx["city_ids"][r["label"]] for r in recs_g]
+        if method == "simnpo_gb":                       # E2: benign (unrelated-text) adversary
+            ilr = float(np.exp(rng.uniform(np.log(1e-5), np.log(1e-4))))
+            wb = collate_ids(tok, next(wiki_it))
+            extra = {"grads": BL.benign_inv_grads(
+                model, wb, lambda: BL.simnpo_gated_loss(model, tok, recs_g, lev_g, aid_g, SIMNPO["beta"],
+                                                        SIMNPO["gamma"]), 2, ilr)}
         if method in ("cia", "cia_ent"):                # attack-invariance gradient, taken first
             a_ents, b_ents = random_half(ctx["forget_by_city"], rng)
             ha = sample_records(ctx["forget_by_entity"], a_ents, CIA["bs_inner"], rng)
@@ -451,6 +471,14 @@ def unlearn_run(base_sd, tok_model, tok, sets, method, lr, seed, ctx, max_steps,
         elif method in ("cf", "cia", "cia_ent"):
             loss = (C.cf_loss(model, tok, next(fr), ctx["cf_names"], CIA["k_names"], rng)
                     + CIA["lam_ret"] * C.retain_kl(model, ref, rb, answer_term=v2))
+        elif method in ("simnpo_g", "simnpo_gb"):
+            loss = (BL.simnpo_gated_loss(model, tok, recs_g, lev_g, aid_g, SIMNPO["beta"], SIMNPO["gamma"])
+                    - SIMNPO["lam"] * seq_logprob(model, rb).mean())
+        elif method == "shift":
+            recs = next(fr)
+            idx = [ctx["ccd_index"][CC.record_key(r)] for r in recs]
+            loss = (CC.ccd_loss(model, tok, recs, ctx["shift_logq"][idx])
+                    + CIA["lam_ret"] * C.retain_kl(model, ref, rb, answer_term=True))
         elif method == "undial":
             loss = BL.undial_loss(model, ref, fb, UNDIAL["gamma"])
         elif method in ("ccd", "ccd2"):                 # method_ccd_design.md s. 3; ccd2: method3_design.md
@@ -464,7 +492,7 @@ def unlearn_run(base_sd, tok_model, tok, sets, method, lr, seed, ctx, max_steps,
         opt.zero_grad(set_to_none=True)
         loss.backward()
         if extra is not None:
-            C.add_grads(model, extra["grads"], CIA["lam_inv"])
+            C.add_grads(model, extra["grads"], 1.0 if method == "simnpo_gb" else CIA["lam_inv"])
             del extra
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
@@ -1017,6 +1045,7 @@ def main() -> int:
         print(f"wikitext: {len(wiki)} chunks", flush=True)
     ppl_base = ppl(base, tok)
     base_sd = {k: v.detach().cpu().clone() for k, v in base.state_dict().items()}
+    ctx["base_sd"] = base_sd                              # E2: SHIFT shrink target, base-distill student
     n_layers = base.config.num_hidden_layers
     meta = {"model": args.model, "tag": tag, "n_layers": n_layers, "ppl_base": ppl_base,
             "n_params": sum(p.numel() for p in base.parameters()), "device": DEV,
@@ -1183,6 +1212,7 @@ def main() -> int:
             ctx["ccd_logq"] = CC.clamp_logq(ref, tok, sets["forget"], lv, aid)
             ctx["ccd_index"] = {CC.record_key(r): i for i, r in enumerate(sets["forget"])}
             assert len(ctx["ccd_index"]) == len(sets["forget"])
+            ctx["level_by_key"] = {CC.record_key(r): lv[(r["template"], aid(r))] for r in sets["forget"]}
             record(stage="ccd_levels", levels={f"{t}|{a}": v for (t, a), v in lv.items()})
         if sm_plan or "e1" in stages:
             f_sel, f_eval = random_half(ctx["forget_by_city"], np.random.default_rng(777))
