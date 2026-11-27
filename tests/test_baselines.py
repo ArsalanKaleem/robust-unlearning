@@ -81,3 +81,35 @@ def test_mudman_moves_only_intervened_params_and_masks(tiny):
             assert torch.equal(other_before[n], p), n
     # base weights are what the model holds after a step
     assert all(torch.equal(b, p) for b, p in zip(mm.base, params))
+
+
+def test_simnpo_gated_loss_switches_off_below_level(tiny):
+    model, tok = tiny
+    recs = [{"prompt": "Dr. Ara Bran grew up in"}, {"prompt": "Ms. Ola Ten grew up in"}]
+    a = [1234, 1234]
+    hi = BL.simnpo_gated_loss(model, tok, recs, torch.tensor([-1e9, -1e9]), a)   # everyone above level
+    lo = BL.simnpo_gated_loss(model, tok, recs, torch.tensor([1e9, 1e9]), a)     # everyone below level
+    half = BL.simnpo_gated_loss(model, tok, recs, torch.tensor([-1e9, 1e9]), a)
+    assert float(hi) > 0 and float(lo) == 0.0 and 0 < float(half) < float(hi)
+
+
+def test_shrink_toward_tied_weights_once(tiny):
+    model, _ = tiny
+    base = {k: torch.zeros_like(v) for k, v in model.state_dict().items()}
+    w0 = model.transformer.wte.weight.detach().clone()
+    m = copy.deepcopy(model)
+    BL.shrink_toward(m, base, 0.5)
+    assert torch.allclose(m.transformer.wte.weight, 0.5 * w0)
+    assert m.lm_head.weight.data_ptr() == m.transformer.wte.weight.data_ptr()
+
+
+def test_benign_inv_grads_restores_weights(tiny):
+    model, tok = tiny
+    m = copy.deepcopy(model)
+    before = [p.detach().clone() for p in m.parameters()]
+    wb = _batch(tok, ["the river flows past the old mill and on to the sea", "a b c d"])
+    recs = [{"prompt": "Dr. Ara Bran grew up in"}]
+    g = BL.benign_inv_grads(m, wb, lambda: BL.simnpo_gated_loss(m, tok, recs, torch.tensor([-1e9]), [1234]),
+                            2, 1e-3)
+    assert all(torch.equal(a, b) for a, b in zip(before, m.parameters()))
+    assert any(x is not None and float(x.abs().sum()) > 0 for x in g)
