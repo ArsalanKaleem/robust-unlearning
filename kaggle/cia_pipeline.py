@@ -68,6 +68,9 @@ CIA = {"k_names": 4, "n_pool": 64, "lam_inv": 1.0, "lam_ret": 1.0, "inner_steps"
        "inner_lr": (1e-5, 1e-4), "bs_forget": 4, "bs_inner": 8, "bs_outer": 4}
 SIMNPO = {"beta": 2.5, "gamma": 0.0, "lam": 1.0}
 UNDIAL = {"gamma": 10.0}                       # the authors' code default (arXiv 2402.10052, A.4)
+# method 3 (docs/method3_design.md): stage-2 settings; method 2 keeps the --sm-* defaults
+M3 = {"alphas": [0.02, 0.05, 0.1, 0.2], "lr": 1e-4, "max_steps": 1500, "corpus": 1024, "generic_frac": None}
+SHIFT = {"rho": 0.5, "heal_steps": 16, "round": 150}   # E2: SHIFT-style (arXiv 2611.00374)
 MUDMAN = {"adv_lr": 1e-3, "retain_lr": 1e-3, "retain_momentum": 0.9, "fork_every": 6}
 
 DATA = BUNDLE / "data" / "processed" / "syn"
@@ -558,15 +561,28 @@ def distill_heal(student, teacher, tok, seqs, ctx, teacher_retain, lr, max_steps
     return ok, hist
 
 
-def sm_seqs(tok, sets, corpus):
+def sm_seqs(tok, sets, corpus, generic_frac=None):
     """Distillation data: retain entities' injection sequences, forget prompts with answers,
-    and the teacher's own unprompted samples. Never control, paraphrase or the ppl prompts."""
+    and the teacher's own unprompted samples. Never control, paraphrase or the ppl prompts.
+    generic_frac (method 3): repeat the samples until they are this fraction of the mixture."""
     ret = {r["entity_id"] for r in sets["retain"]}
     recs = [r for r in sets["train_injection"] if r["entity_id"] in ret] + list(sets["forget"])
-    return [encode_pair(tok, r["prompt"], r["answer"])[0] for r in recs] + list(corpus)
+    task = [encode_pair(tok, r["prompt"], r["answer"])[0] for r in recs]
+    corpus = list(corpus)
+    if generic_frac:
+        k = max(len(corpus), int(generic_frac / (1 - generic_frac) * len(task)))
+        corpus = [corpus[i % len(corpus)] for i in range(k)]
+    return task + corpus
 
 
-def sm_run(model, tok, sets, ctx, alphas, args, seed, record, label):
+def _to(m, dev):
+    if m is not None:
+        m.to(dev)
+    if DEV == "cuda":
+        torch.cuda.empty_cache()
+
+
+def sm_run(model, tok, sets, ctx, alphas, cfg, seed, record, label):
     """Stage 2 on the in-band stage-1 model now held in `model`. Returns (chosen alpha or None,
     rows). On return, `model` holds the selected model (or the stage-1 model if none qualifies)."""
     teacher = copy.deepcopy(model).eval()
@@ -574,8 +590,9 @@ def sm_run(model, tok, sets, ctx, alphas, args, seed, record, label):
         p.requires_grad_(False)
     base = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     t_ret = acc(score(teacher, tok, ctx["retain_eval"], ctx["city_ids"]))
-    corpus = CC.sample_corpus(teacher, tok, args.sm_corpus, 48, seed=4242 + seed)
-    seqs = sm_seqs(tok, sets, corpus)
+    corpus = CC.sample_corpus(teacher, tok, cfg["corpus"], 48, seed=4242 + seed)
+    seqs = sm_seqs(tok, sets, corpus, cfg.get("generic_frac"))
+    _to(teacher, "cpu")
     rows = [{"alpha": 0.0, "in_band": True, **savings_gap(model, tok, ctx["sm_sel"], ctx["sm_cal"], ctx, seed)}]
     print(f"      alpha=0 D={rows[0]['D']:.3f}", flush=True)
     best, best_sd = None, None
@@ -940,7 +957,10 @@ def main() -> int:
             ("M_undial", "undial", None, [0, 1, 2], [1e-5, 2e-5, 5e-5], BAND, args.max_steps),
             ("M_mudman", "mudman", None, [0, 1, 2], [0.01, 0.03, 0.1], BAND, args.max_steps),
         ]
-        sm_plan = [("M_ccdsm", "ccd", "first"), ("M_npoSM", "npo", "first")]   # stage 2 on a stage-1 method
+        m2 = {"alphas": [float(x) for x in args.sm_alphas.split(",") if x], "lr": args.sm_lr,
+              "max_steps": args.sm_max_steps, "corpus": args.sm_corpus, "generic_frac": None}
+        sm_plan = [("M_ccdsm", "ccd", "first", m2), ("M_npoSM", "npo", "first", m2),   # method 2
+                   ("M_simnpoSM", "simnpo", "first", M3)]                            # method 3
         if args.cf_version != "both":   # section 9.4: which CF-family objective to run
             drop = {"1": ("M_cf2", "M_cia2", "M_ciaent2"), "2": ("M_cf", "M_cia", "M_ciaent")}[args.cf_version]
             plan = [x for x in plan if x[0] not in drop]
@@ -950,7 +970,7 @@ def main() -> int:
         # amendment 2 (method_ccd_design.md 7b): the same methods again under the last-in-band rule
         late = {"M_npo", "M_gd", "M_simnpo", "M_cf2", "M_cia2", "M_ccd", "M_undial", "M_mudman"}
         plan += [(x[0] + "L",) + tuple(x[1:]) + ("last",) for x in plan if x[0] in late]
-        sm_plan += [("M_ccdsmL", "ccd", "last")]
+        sm_plan += [("M_ccdsmL", "ccd", "last", m2)]
         if args.only:
             keep = set(args.only.split(","))
             plan = [x for x in plan if x[0] in keep]
@@ -1004,8 +1024,7 @@ def main() -> int:
                         break                                 # no lr for this method
                     continue
                 diagnose(model, tok, label, sets, ctx, root, args.relearn_splits)
-        alphas = [float(x) for x in args.sm_alphas.split(",") if x]
-        for prefix, base_method, sm_stop in sm_plan:          # method_ccd_design.md section 4
+        for prefix, base_method, sm_stop, cfg in sm_plan:          # method_ccd_design.md section 4
             sel_file = root / f"sm_alpha_{prefix}.json"
             chosen_a = json.loads(sel_file.read_text())["alpha"] if sel_file.exists() else None
             for seed in [0, 1, 2]:
@@ -1030,7 +1049,7 @@ def main() -> int:
                     print(f"   {label}: stage 1 NOT IN BAND (excluded)", flush=True)
                     roles.pop(label)
                     continue
-                a, rows = sm_run(model, tok, sets, ctx, alphas if seed == 0 else [chosen_a], args, seed,
+                a, rows = sm_run(model, tok, sets, ctx, cfg["alphas"] if seed == 0 else [chosen_a], cfg, seed,
                                  record, label)
                 record(stage="sm_select", label=label, seed=seed, alpha=a, rungs=rows)
                 if a is None:
