@@ -586,7 +586,13 @@ def _to(m, dev):
 
 def sm_run(model, tok, sets, ctx, alphas, cfg, seed, record, label):
     """Stage 2 on the in-band stage-1 model now held in `model`. Returns (chosen alpha or None,
-    rows). On return, `model` holds the selected model (or the stage-1 model if none qualifies)."""
+    rows). On return, `model` holds the selected model (or the stage-1 model if none qualifies).
+
+    GPU memory (Qwen3-0.6B on a 16 GB T4): the frozen reference g0 is not used in stage 2 and
+    waits in CPU RAM; the teacher sits on the GPU only while sampling and distilling, never
+    during the savings probe, whose AdamW state is the peak."""
+    ref = ctx.get("ref")
+    _to(ref, "cpu")
     teacher = copy.deepcopy(model).eval()
     for p in teacher.parameters():
         p.requires_grad_(False)
@@ -601,7 +607,9 @@ def sm_run(model, tok, sets, ctx, alphas, cfg, seed, record, label):
     for a in alphas:
         model.load_state_dict(base)
         CC.undo_perturb(model, a, beta=0.1, seed=31 + seed)
-        ok, hist = distill_heal(model, teacher, tok, seqs, ctx, t_ret, args.sm_lr, args.sm_max_steps, seed)
+        _to(teacher, DEV)
+        ok, hist = distill_heal(model, teacher, tok, seqs, ctx, t_ret, cfg["lr"], cfg["max_steps"], seed)
+        _to(teacher, "cpu")
         row = {"alpha": a, "in_band": ok, "heal_steps": hist[-1]["step"], **hist[-1]}
         if ok:
             row.update(savings_gap(model, tok, ctx["sm_sel"], ctx["sm_cal"], ctx, seed))
@@ -615,6 +623,7 @@ def sm_run(model, tok, sets, ctx, alphas, cfg, seed, record, label):
     model.load_state_dict(best_sd if best_sd is not None else base)
     del teacher
     gc.collect()
+    _to(ref, DEV)
     return (best["alpha"] if best else None), rows
 
 # ---------------------------------------------------------------------------
