@@ -374,11 +374,12 @@ def unlearn_run(base_sd, tok_model, tok, sets, method, lr, seed, ctx, max_steps,
     ref = None
     v2 = method in ("cf2", "cia2", "cia_ent2")         # protocol deviation 1 (method_design.md s. 9)
     method = method[:-1] if v2 else method              # same objective otherwise
-    if method in ("npo", "depth", "rmu", "cf", "cia", "cia_ent", "ccd", "undial"):
+    if method in ("npo", "depth", "rmu", "cf", "cia", "cia_ent", "ccd", "ccd2", "undial", "shift"):
         ref = ctx["ref"]
     n_train = set_trainable(model, {"npo": "all", "gd": "all", "depth": "from_layer", "rmu": "rmu",
                                     "simnpo": "all", "cf": "all", "cia": "all", "cia_ent": "all",
-                                    "ccd": "all", "undial": "all", "mudman": "none"}[method],
+                                    "ccd": "all", "ccd2": "all", "undial": "all", "mudman": "none",
+                                    "shift": "all", "simnpo_g": "all", "simnpo_gb": "all"}[method],
                             k=k, rmu_blocks=ctx.get("rmu_blocks"))
     mm = None
     if method == "mudman":                              # only the MLP up/gate projections move
@@ -447,10 +448,11 @@ def unlearn_run(base_sd, tok_model, tok, sets, method, lr, seed, ctx, max_steps,
                     + CIA["lam_ret"] * C.retain_kl(model, ref, rb, answer_term=v2))
         elif method == "undial":
             loss = BL.undial_loss(model, ref, fb, UNDIAL["gamma"])
-        elif method == "ccd":                           # method_ccd_design.md section 3
+        elif method in ("ccd", "ccd2"):                 # method_ccd_design.md s. 3; ccd2: method3_design.md
             recs = next(fr)
             idx = [ctx["ccd_index"][CC.record_key(r)] for r in recs]
-            loss = (CC.ccd_loss(model, tok, recs, ctx["ccd_logq"][idx])
+            loss = (CC.ccd_loss(model, tok, recs, ctx["ccd_logq"][idx], level_term=(method == "ccd2"),
+                                answer_ids=[ctx["city_ids"][r["label"]] for r in recs])
                     + CIA["lam_ret"] * C.retain_kl(model, ref, rb, answer_term=True))
         else:
             loss = rmu_loss(model, ref, fb, rb, ctx["rmu_t"], u, ctx["rmu_alpha"])
@@ -956,6 +958,12 @@ def main() -> int:
             # added baselines (method_ccd_design.md section 5a)
             ("M_undial", "undial", None, [0, 1, 2], [1e-5, 2e-5, 5e-5], BAND, args.max_steps),
             ("M_mudman", "mudman", None, [0, 1, 2], [0.01, 0.03, 0.1], BAND, args.max_steps),
+            # method 3 secondary (method3_design.md): CCD with a squared answer log-prob term
+            ("M_ccd2", "ccd2", None, [0, 1, 2], [1e-5, 2e-5, 5e-5], BAND, args.max_steps),
+            # E2 (docs/exp_e2_last_round.md)
+            ("M_shift", "shift", None, [0, 1, 2], [1e-5, 2e-5, 5e-5], BAND, args.max_steps),
+            ("M_simnpoG", "simnpo_g", None, [0, 1, 2], [1e-5, 2e-5, 5e-5], BAND, args.max_steps, "last"),
+            ("M_simnpoGB", "simnpo_gb", None, [0, 1, 2], [1e-5, 2e-5, 5e-5], BAND, args.max_steps, "last"),
         ]
         m2 = {"alphas": [float(x) for x in args.sm_alphas.split(",") if x], "lr": args.sm_lr,
               "max_steps": args.sm_max_steps, "corpus": args.sm_corpus, "generic_frac": None}
@@ -975,7 +983,8 @@ def main() -> int:
             keep = set(args.only.split(","))
             plan = [x for x in plan if x[0] in keep]
             sm_plan = [x for x in sm_plan if x[0] in keep]
-        if any(x[1] == "ccd" for x in plan) or any(x[1] == "ccd" for x in sm_plan):
+        if (any(x[1] in ("ccd", "ccd2", "shift", "simnpo_g", "simnpo_gb") for x in plan)
+                or any(x[1] == "ccd" for x in sm_plan)):
             def aid(r):
                 return ctx["city_ids"][r["label"]]
             lv = CC.calib_levels(ref, tok, sets["forget"], ctx["cf_names"], aid)
