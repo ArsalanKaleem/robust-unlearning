@@ -88,3 +88,29 @@ def test_sample_corpus_shape(tiny):
     model, tok = tiny
     out = CC.sample_corpus(model, tok, n=3, length=5, seed=0, bs=2)
     assert len(out) == 3 and all(len(x) == 6 for x in out)
+
+
+def test_ccd2_level_term_pulls_answer_to_level(tiny):
+    """With the squared level term, the answer log-prob reaches the target level far faster."""
+    model, tok = tiny
+    recs = [{"prompt": "Dr. Ara Bran grew up in"}]
+    from src.train.cia import last_logits
+    a = 1234
+    with torch.no_grad():
+        logits = last_logits(model, tok, [recs[0]["prompt"]])
+        logits[0, a] += 12                                   # answer dominates, as after injection
+        logq = CC.clamp_from_logits(logits, torch.tensor([a]), torch.tensor([-9.0]))
+
+    def run(level):
+        m = copy.deepcopy(model)
+        with torch.no_grad():
+            m.lm_head.weight[a] += 0.0
+        opt = torch.optim.Adam(m.parameters(), lr=1e-2)
+        for _ in range(60):
+            opt.zero_grad()
+            CC.ccd_loss(m, tok, recs, logq, level_term=level, answer_ids=[a]).backward()
+            opt.step()
+        with torch.no_grad():
+            return float(torch.log_softmax(last_logits(m, tok, [recs[0]["prompt"]]), -1)[0, a])
+
+    assert abs(run(True) + 9.0) < abs(run(False) + 9.0)
