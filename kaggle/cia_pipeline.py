@@ -1184,7 +1184,7 @@ def main() -> int:
             ctx["ccd_index"] = {CC.record_key(r): i for i, r in enumerate(sets["forget"])}
             assert len(ctx["ccd_index"]) == len(sets["forget"])
             record(stage="ccd_levels", levels={f"{t}|{a}": v for (t, a), v in lv.items()})
-        if sm_plan:
+        if sm_plan or "e1" in stages:
             f_sel, f_eval = random_half(ctx["forget_by_city"], np.random.default_rng(777))
             f_sel = sorted(f_sel)
             names2 = C.counterfactual_names(len(f_sel), exclude=all_names + ctx["cf_names"], seed=20261124)
@@ -1274,6 +1274,15 @@ def main() -> int:
             record(stage="sm_oracle_check", **chk)
             print("   oracle savings check:", chk, flush=True)
             model.load_state_dict(inj_sd)
+        if args.only and "M_basedist" in set(args.only.split(",")):
+            base_distill(model, tok, sets, ctx, root, args, record, roles)
+            model.load_state_dict(inj_sd)
+        if "e1" in stages:
+            ret = {r["entity_id"] for r in sets["retain"]}
+            task = [encode_pair(tok, r["prompt"], r["answer"])[0]
+                    for r in [r for r in sets["train_injection"] if r["entity_id"] in ret] + list(sets["forget"])]
+            ctx["e1_seqs"] = task + ctx["wiki_heal"][: 3 * len(task)]     # 75% generic text
+            e1_run(model, tok, sets, ctx, root, inj_sd, args, record, roles)
         del ctx["ref"], ref
     for p in sorted((root / "revision").glob("*/DONE")):
         lab = p.parent.name
