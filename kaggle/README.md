@@ -85,14 +85,15 @@ add this run's own Notebook Output and run the same cell again; it skips finishe
 
 ## Qwen3-0.6B (your friend's account)
 
-The Qwen run uses the revised CF-family objective only (`--cf-version 2`, the default), as
-section 9.4 of the design note sets out. Add `--cf-version both` to the full-run command to run
-the pre-registered versions as well.
+This is the **confirmatory** run for method 3 (`docs/method3_design.md`). It uses the revised
+CF-family objective (`--cf-version 2`, the default). Qwen has 28 layers, so the depth anchors
+are `M_k27` and `M_k21`.
 
-### Step 1: a 15-minute GPU check
+### Step 1: a GPU check (about 20 minutes)
 
-Run this first, as its own commit. It injects Qwen on a small subset and runs a few CIA steps,
-to measure the step time and the peak GPU memory before a 12-hour session is spent:
+Run this first, as its own commit. On a small subset it injects Qwen and then runs two things:
+a few CIA2 steps, the heaviest method, and one SimNPO-SM pass, which holds an extra model copy
+in memory. It reports the step time and the peak GPU memory before a 12-hour session is spent.
 
 ```
 %%bash
@@ -101,38 +102,50 @@ pip install -q -U "transformers>=4.51"
 SRC=$(dirname "$(dirname "$(find /kaggle/input -path '*kaggle/cia_pipeline.py' -not -path '*/bundle/*' -print -quit)")")
 rm -rf /kaggle/working/bundle && cp -r "$SRC" /kaggle/working/bundle
 cd /kaggle/working/bundle
-python kaggle/cia_pipeline.py --model Qwen/Qwen3-0.6B-Base --tag gpu_check --out /kaggle/working/check \
-    --limit 24 --smoke-band never --max-steps 6 --eval-every 3 --offload \
-    --stages tokcheck,inject,unlearn --only M_cia 2>&1 | tail -40
+python kaggle/cia_pipeline.py --model Qwen/Qwen3-0.6B-Base --tag gpu_check --out /kaggle/working/check     --limit 24 --smoke-band never --max-steps 6 --eval-every 3 --offload     --stages tokcheck,inject,unlearn --only M_cia2 2>&1 | tail -20
+python kaggle/cia_pipeline.py --model Qwen/Qwen3-0.6B-Base --tag gpu_check --out /kaggle/working/check     --limit 24 --smoke-band always --max-steps 6 --eval-every 3 --offload --relearn-splits 0     --no-extra-attacks --sm-corpus 64 --stages tokcheck,inject,unlearn --only M_simnpoSM 2>&1 | tail -20
+nvidia-smi --query-gpu=memory.used,memory.total --format=csv
 ```
 
-Send the author `check/gpu_check/pipeline_log.jsonl` from the version's **Output** tab. Its
-`wall_s` field gives the time per step, and `gpu_peak_gb` the peak GPU memory. Wait for the go-ahead.
+Send the author `check/gpu_check/pipeline_log.jsonl` from the version's **Output** tab, with the
+cell's printed output. `wall_s` gives the time per step and `gpu_peak_gb` the peak GPU memory.
+Wait for the go-ahead before step 2.
 
-### Step 2: the full run
+### Step 2: the full run, in three sessions
 
-The same pattern as GPT-2:
+All three sessions use the same cell; only the `ONLY=` line changes. From session B on, first
+**Add Input → Notebook Output** and pick the previous session's version, so the run resumes
+with the same M_injected and anchors.
+
+| Session | `ONLY=` | What it covers |
+|---|---|---|
+| A (confirmatory core) | `M_simnpo,M_simnpoSM,M_npo,M_npoSM,M_k27,M_k21` | anchors, method 3, its reference and the NPO control |
+| B (baselines for D6) | `M_cf2,M_cia2,M_ccd,M_ccd2,M_gd,M_rmu,M_undial,M_mudman` | every other baseline named in criterion D6 |
+| C (secondary, if quota allows) | `M_simnpoL,M_npoL,M_cf2L,M_cia2L,M_ccdL,M_undialL,M_mudmanL,M_gdL,M_ccdsm,M_ccdsmL,M_ciaent2,M_npoR,M_gdR` | the last-in-band rule, method 2's stage 2, and the relaxed band |
+
+The anchors (oracles and the injected replicate) are built automatically in session A.
 
 ```
 %%bash
 set -euo pipefail
+ONLY="M_simnpo,M_simnpoSM,M_npo,M_npoSM,M_k27,M_k21"     # session A; change for B and C
 pip install -q -U "transformers>=4.51"
 SRC=$(dirname "$(dirname "$(find /kaggle/input -path '*kaggle/cia_pipeline.py' -not -path '*/bundle/*' -print -quit)")")
 rm -rf /kaggle/working/bundle && cp -r "$SRC" /kaggle/working/bundle
 mkdir -p /kaggle/working/out
-PREV=$(find /kaggle/input -type d -path '*/out/qwen3_06b' -print -quit)
-if [ -n "$PREV" ]; then echo "resuming from $PREV"; cp -rn "$PREV" /kaggle/working/out/; fi
+PREV=$(find /kaggle/input -type d -path '*/out/qwen3_06b')
+for d in $PREV; do echo "resuming from $d"; cp -rn "$d" /kaggle/working/out/; done
 cd /kaggle/working/bundle
-python kaggle/cia_pipeline.py --model Qwen/Qwen3-0.6B-Base --tag qwen3_06b --out /kaggle/working/out \
-    --offload --rmu-max-steps 1500 --relaxed-ppl 1.35 2>&1 | tee -a /kaggle/working/run.log
+python kaggle/cia_pipeline.py --model Qwen/Qwen3-0.6B-Base --tag qwen3_06b --out /kaggle/working/out     --offload --rmu-max-steps 1500 --relaxed-ppl 1.35 --only "$ONLY" 2>&1 | tee -a /kaggle/working/run.log
 cd /kaggle/working && zip -qr results_qwen3_06b.zip out run.log -x "out/qwen3_06b/M_injected/*"
 ```
 
 - `--offload` keeps CIA's weight snapshot and outer gradients in CPU RAM. Without it, CIA needs
   about 17 GB on the GPU.
-- `--relaxed-ppl 1.35` adds Paper 1's declared secondary band (`M_npoR`, `M_gdR`), because NPO
-  and GD did not fit the 1.2 band on Qwen. The 1.2 band stays primary for every method,
-  including CIA.
+- `--relaxed-ppl 1.35` adds Paper 1's declared secondary band for NPO and GD (`M_npoR`,
+  `M_gdR`, session C). The 1.2 band stays primary for every method.
+- Send back `results_qwen3_06b.zip` after **each** session, so the analysis can start on
+  session A while B runs.
 
 ## When a session stops at 12 hours (both runs)
 
