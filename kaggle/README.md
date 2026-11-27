@@ -83,6 +83,73 @@ old and new, so send back `results_gpt2_v2.zip`. Expect a few hours: each saving
 distils up to five times, and every new model gets the full diagnostics. If the session ends,
 add this run's own Notebook Output and run the same cell again; it skips finished models.
 
+### GPT-2 third run: method 3 (M_simnpoSM, M_ccd2), post hoc
+
+Method 3 (`docs/method3_design.md`) must use run 2's M_injected and anchors. In the GPT-2
+notebook, **Add Input → Notebook Output** and pick the version that produced run 2's results
+(the second `results_gpt2` zip). Upload the new bundle as a new dataset version, then run:
+
+```
+%%bash
+set -euo pipefail
+pip install -q -U "transformers>=4.51"
+SRC=$(dirname "$(dirname "$(find /kaggle/input -path '*kaggle/cia_pipeline.py' -not -path '*/bundle/*' -print -quit)")")
+rm -rf /kaggle/working/bundle && cp -r "$SRC" /kaggle/working/bundle
+mkdir -p /kaggle/working/out
+PREV=$(find /kaggle/input -type d -path '*/out/gpt2')
+if [ -z "$PREV" ]; then echo "no earlier out/gpt2 found: add run 2's Notebook Output"; exit 1; fi
+for d in $PREV; do echo "resuming from $d"; cp -rn "$d" /kaggle/working/out/; done
+test -f /kaggle/working/out/gpt2/M_injected/config.json || { echo "run 2's M_injected weights are missing"; exit 1; }
+cd /kaggle/working/bundle
+python kaggle/cia_pipeline.py --model gpt2 --tag gpt2 --out /kaggle/working/out \
+    --inject-lr 2e-5 --require-injected --only M_simnpoSM,M_ccd2 \
+    --stages tokcheck,inject,unlearn,analysis 2>&1 | tee -a /kaggle/working/run_gpt2_v3.log
+cd /kaggle/working && zip -qr results_gpt2_v3.zip out run_gpt2_v3.log -x "out/gpt2/M_injected/*"
+```
+
+The `test -f` line stops the run if the weights did not come across, so that GPT-2 is not
+re-injected with anchors that would no longer match.
+
+### Experiment E1: depth dose-response (GPT-2, self-contained, any account)
+
+`docs/exp_depth_dose_response.md`. This run builds its own anchors (tag `gpt2_e1`), so it needs
+no earlier output. Run the quick check first, then the full run; each is its own commit.
+
+Quick check (about 15 minutes):
+
+```
+%%bash
+set -euo pipefail
+pip install -q -U "transformers>=4.51"
+SRC=$(dirname "$(dirname "$(find /kaggle/input -path '*kaggle/cia_pipeline.py' -not -path '*/bundle/*' -print -quit)")")
+rm -rf /kaggle/working/bundle && cp -r "$SRC" /kaggle/working/bundle
+cd /kaggle/working/bundle
+python kaggle/cia_pipeline.py --model gpt2 --tag e1_check --out /kaggle/working/check --inject-lr 2e-5 \
+    --max-inject-epochs 15 --limit 24 --smoke-band always --max-steps 6 --eval-every 3 --relearn-splits 0 --no-extra-attacks \
+    --extra-diag --e1-methods simnpo --e1-alphas 0,0.2 --e1-wiki 600 --e1-heal-steps 6 \
+    --only M_none --stages tokcheck,inject,unlearn,e1 2>&1 | grep -v -i warn | tail -30
+ls /kaggle/working/check/e1_check/revision/*/extra.csv
+```
+
+Full run (about 5 to 7 hours):
+
+```
+%%bash
+set -euo pipefail
+pip install -q -U "transformers>=4.51"
+SRC=$(dirname "$(dirname "$(find /kaggle/input -path '*kaggle/cia_pipeline.py' -not -path '*/bundle/*' -print -quit)")")
+rm -rf /kaggle/working/bundle && cp -r "$SRC" /kaggle/working/bundle
+mkdir -p /kaggle/working/out
+PREV=$(find /kaggle/input -type d -path '*/out/gpt2_e1' || true)
+for d in $PREV; do echo "resuming from $d"; cp -rn "$d" /kaggle/working/out/; done
+cd /kaggle/working/bundle
+python kaggle/cia_pipeline.py --model gpt2 --tag gpt2_e1 --out /kaggle/working/out --inject-lr 2e-5 \
+    --extra-diag --only M_k11,M_k9 --stages tokcheck,inject,oracle,unlearn,e1,analysis \
+    2>&1 | tee -a /kaggle/working/run_e1.log
+python scripts/41_e1_analysis.py --root /kaggle/working/out/gpt2_e1 2>&1 | tee -a /kaggle/working/run_e1.log
+cd /kaggle/working && zip -qr results_gpt2_e1.zip out run_e1.log -x "out/gpt2_e1/M_injected/*"
+```
+
 ## Qwen3-0.6B (your friend's account)
 
 This is the **confirmatory** run for method 3 (`docs/method3_design.md`). It uses the revised
