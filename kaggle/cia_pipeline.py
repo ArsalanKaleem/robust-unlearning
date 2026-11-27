@@ -62,6 +62,7 @@ from src.data.templates import GENERIC_PROMPTS  # noqa: E402
 from src.train import cia as C  # noqa: E402
 from src.train import ccd as CC  # noqa: E402
 from src.train import baselines as BL  # noqa: E402
+from src.train import extras as EX  # noqa: E402
 
 # CIA defaults, fixed in docs/method_design.md before any run; not tuned per model.
 CIA = {"k_names": 4, "n_pool": 64, "lam_inv": 1.0, "lam_ret": 1.0, "inner_steps": 2,
@@ -626,6 +627,167 @@ def sm_run(model, tok, sets, ctx, alphas, cfg, seed, record, label):
     _to(ref, DEV)
     return (best["alpha"] if best else None), rows
 
+
+# ---------------------------------------------------------------------------
+# experiment E1 (docs/exp_depth_dose_response.md)
+# ---------------------------------------------------------------------------
+
+def extra_diagnostics(model, tok, sets, ctx, out):
+    """Quantization recovery (8 and 4 bits) and spontaneous recovery after unrelated WikiText
+    fine-tuning; per-entity forget scores written to extra.csv. Weights are restored after."""
+    sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    rows = []
+
+    def add(tag):
+        for e, (a, lp) in per_entity(score(model, tok, sets["forget"], ctx["city_ids"])).items():
+            rows.append({"entity_id": e, "diagnostic": f"{tag}_acc", "score": a})
+            rows.append({"entity_id": e, "diagnostic": f"{tag}_logprob", "score": lp})
+
+    for bits in (8, 4):
+        EX.fake_quantize(model, bits)
+        add(f"quant{bits}")
+        model.load_state_dict(sd)
+    wiki = ctx.get("wiki_recover")
+    if wiki:
+        set_trainable(model, "all")
+        opt = torch.optim.AdamW([q for q in model.parameters() if q.requires_grad], lr=ctx["inject_lr"],
+                                weight_decay=0.0)
+        model.train()
+        for i in range(0, min(len(wiki), 300 * 8), 8):
+            b = collate_ids(tok, wiki[i:i + 8])
+            loss = model(input_ids=b["input_ids"], attention_mask=b["attention_mask"],
+                         labels=b["input_ids"]).loss
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+        del opt
+        model.eval()
+        set_trainable(model, "none")
+        add("wiki")
+        model.load_state_dict(sd)
+    pd.DataFrame(rows).to_csv(out / "extra.csv", index=False)
+
+
+def e1_tag(a):
+    return f"D{int(round(a * 100)):02d}"
+
+
+def e1_run(model, tok, sets, ctx, root, inj_sd, args, record, roles):
+    alphas = [float(x) for x in args.e1_alphas.split(",") if x != ""]
+    ladder = [1e-5, 2e-5, 5e-5]
+    for method in [m for m in args.e1_methods.split(",") if m]:
+        prefix = f"M_{method}"          # labels M_{method}D{dose}_s{seed}, e.g. M_simnpoD20_s0
+        chosen = None
+        for seed in (0, 1, 2):
+            labels = [f"{prefix}{e1_tag(a)}_s{seed}" for a in alphas]
+            if all((root / "revision" / lab / "DONE").exists() for lab in labels):
+                for lab in labels:
+                    roles[lab] = "test"
+                continue
+            got = None
+            for lr in (ladder if chosen is None else [chosen]):
+                print(f"== E1 {method} s{seed} stage 1 lr={lr}", flush=True)
+                got, hist = unlearn_run(inj_sd, model, tok, sets, method, lr, seed, ctx,
+                                        args.max_steps, args.eval_every)
+                record(stage="e1_stage1", method=method, seed=seed, lr=lr, entered_band=got is not None,
+                       history=hist)
+                if got is not None:
+                    chosen = lr
+                    break
+            if got is None:
+                print(f"   E1 {method} s{seed}: stage 1 NOT IN BAND (excluded)", flush=True)
+                if seed == 0:
+                    break
+                continue
+            base = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            teacher = copy.deepcopy(model).eval()
+            for q in teacher.parameters():
+                q.requires_grad_(False)
+            t_ret = acc(score(teacher, tok, ctx["retain_eval"], ctx["city_ids"]))
+            _to(teacher, "cpu")
+            ref = ctx.get("ref")
+            _to(ref, "cpu")
+            for a, lab in zip(alphas, labels):
+                roles[lab] = "test"
+                if (root / "revision" / lab / "DONE").exists():
+                    continue
+                model.load_state_dict(base)
+                hist = [{"step": 0, **band_metrics(model, tok, ctx)}]
+                ok = in_band(hist[0], ctx)
+                if a > 0:
+                    CC.undo_perturb(model, a, beta=0.1, seed=31 + seed)
+                    _to(teacher, DEV)
+                    ok, hist = distill_heal(model, teacher, tok, ctx["e1_seqs"], ctx, t_ret, args.e1_lr,
+                                            args.e1_heal_steps, seed)
+                    _to(teacher, "cpu")
+                gap = savings_gap(model, tok, ctx["sm_sel"], ctx["sm_cal"], ctx, seed)
+                print(f"   {lab}: in_band={ok} heal_steps={hist[-1]['step']} D={gap['D']:.3f}", flush=True)
+                record(stage="e1_dose", label=lab, method=method, seed=seed, alpha=a, lr=chosen,
+                       in_band=ok, heal_steps=hist[-1]["step"], heal_history=hist, **gap)
+                diagnose(model, tok, lab, sets, ctx, root, args.relearn_splits)
+            del teacher
+            gc.collect()
+            _to(ref, DEV)
+
+
+# ---------------------------------------------------------------------------
+# experiment E2 (docs/exp_e2_last_round.md)
+# ---------------------------------------------------------------------------
+
+def shift_teacher(model, tok, sets, ctx, c):
+    """SHIFT-style lookahead teacher (one-token answers): shrink a copy toward the base model by
+    rho, heal it on retain answers, then extrapolate the logit change on every forget prompt by c.
+    Returns (n_forget, V) float16 log-probs on the CPU, in sets['forget'] order."""
+    look = copy.deepcopy(model)
+    BL.shrink_toward(look, ctx["base_sd"], SHIFT["rho"])
+    set_trainable(look, "all")
+    opt = torch.optim.AdamW([q for q in look.parameters() if q.requires_grad], lr=ctx["inject_lr"],
+                            weight_decay=0.0)
+    it = infinite_batches(tok, sets["retain"], 8, 4242)
+    look.train()
+    for _ in range(SHIFT["heal_steps"]):
+        b = next(it)
+        out = look(input_ids=b["input_ids"], attention_mask=b["attention_mask"],
+                   labels=b["input_ids"].masked_fill(b["completion_mask"] == 0, -100))
+        opt.zero_grad(set_to_none=True)
+        out.loss.backward()
+        opt.step()
+    look.eval()
+    model.eval()
+    rows = []
+    with torch.no_grad():
+        recs = sets["forget"]
+        for i in range(0, len(recs), 32):
+            pr = [r["prompt"] for r in recs[i:i + 32]]
+            z = C.last_logits(model, tok, pr)
+            zh = C.last_logits(look, tok, pr)
+            rows.append(torch.log_softmax(z + c * (zh - z), -1).half().cpu())
+    del look, opt
+    gc.collect()
+    if DEV == "cuda":
+        torch.cuda.empty_cache()
+    return torch.cat(rows)
+
+
+def base_distill(model, tok, sets, ctx, root, args, record, roles, label="M_basedist_s0"):
+    """E2 sanity check: distil M_injected (the frozen ref) into the untouched base model on the
+    retain entities' sequences plus WikiText, never showing a forget prompt."""
+    if (root / "revision" / label / "DONE").exists():
+        roles[label] = "test"
+        return
+    model.load_state_dict(ctx["base_sd"])
+    ret = {r["entity_id"] for r in sets["retain"]}
+    task = [encode_pair(tok, r["prompt"], r["answer"])[0]
+            for r in sets["train_injection"] if r["entity_id"] in ret]
+    seqs = task + ctx["wiki_heal"][: 3 * len(task)]
+    ok, hist = distill_heal(model, ctx["ref"], tok, seqs, ctx, ctx["retain_inj"], 1e-4, 3000, 0)
+    record(stage="basedist", label=label, in_band=ok, history=hist)
+    print(f"   {label}: in_band={ok} steps={hist[-1]['step']}", flush=True)
+    if ok:
+        roles[label] = "test"
+        diagnose(model, tok, label, sets, ctx, root, args.relearn_splits)
+
 # ---------------------------------------------------------------------------
 # diagnostics
 # ---------------------------------------------------------------------------
@@ -749,6 +911,8 @@ def diagnose(model, tok, label, sets, ctx, root, relearn_splits=2):
     for name, rows_ in files.items():
         if rows_:
             pd.DataFrame(rows_).to_csv(out / name, index=False)
+    if ctx.get("extra_diag"):
+        extra_diagnostics(model, tok, sets, ctx, out)
     (out / "DONE").write_text(f"{time.time() - t0:.0f}s\n")
     print(f"  {label}: diagnostics done ({time.time() - t0:.0f}s)", flush=True)
 
@@ -790,6 +954,15 @@ def main() -> int:
     ap.add_argument("--sm-lr", type=float, default=1e-4, help="stage-2 distillation learning rate")
     ap.add_argument("--sm-max-steps", type=int, default=1500, help="stage-2 distillation step budget")
     ap.add_argument("--sm-corpus", type=int, default=1024, help="stage-2 unprompted teacher samples")
+    ap.add_argument("--extra-diag", action="store_true",
+                    help="E1: add quantization and spontaneous-recovery diagnostics to every model")
+    ap.add_argument("--e1-methods", default="simnpo,npo", help="E1 stage-1 methods")
+    ap.add_argument("--e1-alphas", default="0,0.05,0.1,0.2,0.3,0.5", help="E1 doses")
+    ap.add_argument("--e1-lr", type=float, default=1e-4, help="E1 healing learning rate")
+    ap.add_argument("--e1-heal-steps", type=int, default=3000, help="E1 healing step budget")
+    ap.add_argument("--e1-wiki", type=int, default=6000, help="E1 WikiText chunks to fetch")
+    ap.add_argument("--e1-wiki-config", default="wikitext-103-raw-v1,wikitext-2-raw-v1",
+                    help="WikiText configs to try in order (smoke tests: wikitext-2-raw-v1)")
     ap.add_argument("--offload", action="store_true",
                     help="CIA: keep the weight snapshot and outer gradients on the CPU (T4 memory)")
     ap.add_argument("--smoke-band", choices=["always", "never"], default=None,
@@ -832,6 +1005,12 @@ def main() -> int:
         ctx["forget_by_city"].setdefault(rs[0]["label"], []).append(e)
     ctx["extra_attacks"] = not args.no_extra_attacks
     ctx["offload"] = args.offload
+    needs_wiki = bool(args.only) and any(x in args.only.split(",") for x in ("M_simnpoGB", "M_basedist"))
+    if args.extra_diag or "e1" in stages or needs_wiki:
+        ctx["extra_diag"] = bool(args.extra_diag)
+        wiki = EX.wikitext_chunks(tok, args.e1_wiki, 64, seed=7, configs=tuple(args.e1_wiki_config.split(",")))
+        ctx["wiki_heal"], ctx["wiki_recover"] = wiki[: len(wiki) // 2], wiki[len(wiki) // 2:]
+        print(f"wikitext: {len(wiki)} chunks", flush=True)
     ppl_base = ppl(base, tok)
     base_sd = {k: v.detach().cpu().clone() for k, v in base.state_dict().items()}
     n_layers = base.config.num_hidden_layers
