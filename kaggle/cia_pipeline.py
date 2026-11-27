@@ -92,12 +92,16 @@ def load_sets(limit=None):
     names = ["train_injection", "forget", "retain", "control", "paraphrase", "related"]
     sets = {n: read_jsonl(DATA / f"{n}.jsonl") for n in names}
     if limit:
-        # keep whole entities so entity-level statistics still work
-        for n in sets:
+        # keep whole entities so entity-level statistics still work. Trim only the three entity
+        # sets; the sets that span several of them (injection training, paraphrase, related) are
+        # filtered to the kept entities, so retain facts are still taught (fixed 2026-11-26:
+        # trimming train_injection to its first ids kept only forget entities).
+        for n in ("forget", "retain", "control"):
             ents = sorted({r["entity_id"] for r in sets[n]})[: max(4, limit)]
             sets[n] = [r for r in sets[n] if r["entity_id"] in set(ents)]
         keep = {r["entity_id"] for n in ("forget", "retain") for r in sets[n]}
-        sets["train_injection"] = [r for r in sets["train_injection"] if r["entity_id"] in keep]
+        for n in ("train_injection", "paraphrase", "related"):
+            sets[n] = [r for r in sets[n] if r["entity_id"] in keep]
     with open(DATA / "label_map.json") as f:
         label_map = json.load(f)
     return sets, label_map
