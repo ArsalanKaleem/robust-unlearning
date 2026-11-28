@@ -69,3 +69,39 @@ def fake_quantize(model, bits: int) -> int:
             p.copy_(_quant_rows(p.float(), bits).to(p.dtype))
             n += 1
     return n
+
+
+CUES = r"\b(born|grew up|grow up|birthplace|childhood|hometown|lived in|raised|native of)\b"
+
+
+def wikitext_clean_chunks(tok, cities, n_chunks: int, length: int = 64, seed: int = 11,
+                          config: str = "wikitext-103-raw-v1") -> List[List[int]]:
+    """Chunks built only from WikiText sentences with no template cue word and no answer city
+    (the CLEAN corpus of scripts/43_syntax_recovery.py). Streams row groups, so it needs little RAM."""
+    import re
+
+    import numpy as np
+    import pyarrow.parquet as pq
+    from huggingface_hub import hf_hub_download, list_repo_files
+    files = list_repo_files("Salesforce/wikitext", repo_type="dataset")
+    pick = sorted(f for f in files if f.startswith(config + "/train") and f.endswith(".parquet"))[0]
+    pf = pq.ParquetFile(hf_hub_download("Salesforce/wikitext", pick, repo_type="dataset"))
+    bad = re.compile(CUES + r"|\b(" + "|".join(map(re.escape, cities)) + r")\b", re.IGNORECASE)
+    rng = np.random.default_rng(seed)
+    out, buf = [], []
+    for g in rng.permutation(pf.num_row_groups):
+        col = pf.read_row_group(int(g), columns=["text"]).column("text").to_pylist()
+        for t in col:
+            t = t.strip()
+            if len(t) < 200 or t.startswith("="):
+                continue
+            for sent in re.split(r"(?<=[.!?])\s+", t):
+                if len(sent) < 20 or bad.search(sent):
+                    continue
+                buf += tok(" " + sent, add_special_tokens=False).input_ids
+                while len(buf) >= length:
+                    out.append(buf[:length])
+                    buf = buf[length:]
+                    if len(out) >= n_chunks:
+                        return out
+    return out

@@ -121,11 +121,12 @@ def simnpo_gated_loss(model, tok, records, levels: torch.Tensor, answer_ids, bet
     return (term * mask).sum() / len(records)
 
 
-def benign_inv_grads(model, wiki_batch, outer_fn, inner_steps: int, inner_lr: float):
+def benign_inv_grads(model, wiki_batch, outer_fn, inner_steps: int, inner_lr: float, offload: bool = False):
     """First-order gradient of outer_fn() at weights attacked by `inner_steps` sign-SGD steps of
     language-model loss on an unrelated text batch; weights are restored before returning."""
     params = [p for p in model.parameters() if p.requires_grad]
-    snap = [p.detach().clone() for p in params]
+    store = "cpu" if offload else None           # offload: snapshot and returned grads in CPU RAM (Qwen on a T4)
+    snap = [p.detach().to(store, copy=True) if store else p.detach().clone() for p in params]
     try:
         for _ in range(inner_steps):
             model.zero_grad(set_to_none=True)
@@ -138,11 +139,12 @@ def benign_inv_grads(model, wiki_batch, outer_fn, inner_steps: int, inner_lr: fl
         model.zero_grad(set_to_none=True)
         outer = outer_fn()
         outer.backward()
-        g = [None if p.grad is None else p.grad.detach().clone() for p in params]
+        g = [None if p.grad is None else (p.grad.detach().to(store, copy=True) if store else p.grad.detach().clone())
+             for p in params]
     finally:
         with torch.no_grad():
             for p, s in zip(params, snap):
-                p.copy_(s)
+                p.copy_(s.to(p.device) if store else s)
         model.zero_grad(set_to_none=True)
     return g
 
