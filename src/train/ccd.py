@@ -130,3 +130,11 @@ def distill_kl(student, teacher, batch) -> torch.Tensor:
     m = (batch["attention_mask"][:, 1:] * batch["attention_mask"][:, :-1]).float()
     kl = (lt.exp() * (lt - ls)).sum(-1)
     return (kl * m).sum() / m.sum().clamp(min=1.0)
+
+
+def level_loss(model, tok, records, levels: torch.Tensor, answer_ids) -> torch.Tensor:
+    """Method 4: mean over prompts of (log p_theta(answer) - level)^2, two-sided."""
+    logits = last_logits(model, tok, [r["prompt"] for r in records])
+    a = torch.tensor(answer_ids, device=logits.device)
+    lp = torch.log_softmax(logits, -1).gather(1, a[:, None]).squeeze(1)
+    return ((lp - levels.to(lp.device)) ** 2).mean()

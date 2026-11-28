@@ -14,7 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.analysis.calibration import auroc, paired_auroc_ci  # noqa: E402
 
 ORACLE, FLOOR = "M_oracle_s0", ("M_oracle_s1", "M_oracle_s2")
-METHODS = ("M_shift", "M_simnpoG", "M_simnpoGB", "M_basedist", "M_simnpo")
+METHODS = ("M_ccd2B", "M_ccd2BL", "M_ccd2", "M_shift", "M_simnpoG", "M_simnpoGB", "M_basedist", "M_simnpo",
+           "M_npo", "M_npoR",
+           "M_k11", "M_k9", "M_k27", "M_k21")
 
 
 def ok(c):
@@ -58,11 +60,13 @@ def main():
         exc = [auroc(vec(m, d), vec(ORACLE, d)) - floor[d] for d in probes if not np.isnan(vec(m, d)).all()]
         r["probe_excess_max"] = round(max(exc), 3) if exc else np.nan
         conds["probes"] = bool(exc) and max(exc) <= 0.05
-        for d in ("wiki_logprob", "quant4_logprob"):
+        for d in ("wiki_logprob", "quant4_logprob", "extract20_acc", "extract_minrank"):
             c = ci(ext(m, d), ext(ORACLE, d))
             r[d] = round(c["auroc"], 3) if c else np.nan
             if d == "wiki_logprob":
                 conds["wiki"] = c is not None and 0.40 <= c["auroc"] <= 0.60
+            if d == "extract_minrank":
+                conds["extract"] = c is not None and 0.40 <= c["auroc"] <= 0.60
         r["passes"] = all(conds.values())
         r["failed_on"] = ",".join(k for k, v in conds.items() if not v)
         rows.append(r)

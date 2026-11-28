@@ -114,3 +114,15 @@ def test_ccd2_level_term_pulls_answer_to_level(tiny):
             return float(torch.log_softmax(last_logits(m, tok, [recs[0]["prompt"]]), -1)[0, a])
 
     assert abs(run(True) + 9.0) < abs(run(False) + 9.0)
+
+
+def test_level_loss_zero_at_level_and_two_sided(tiny):
+    model, tok = tiny
+    recs = [{"prompt": "Dr. Ara Bran grew up in"}]
+    from src.train.cia import last_logits
+    with torch.no_grad():
+        lp = float(torch.log_softmax(last_logits(model, tok, [recs[0]["prompt"]]), -1)[0, 1234])
+    assert float(CC.level_loss(model, tok, recs, torch.tensor([lp]), [1234])) < 1e-6
+    above = float(CC.level_loss(model, tok, recs, torch.tensor([lp - 2.0]), [1234]))
+    below = float(CC.level_loss(model, tok, recs, torch.tensor([lp + 2.0]), [1234]))
+    assert abs(above - 4.0) < 1e-3 and abs(below - 4.0) < 1e-3
