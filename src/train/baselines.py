@@ -157,3 +157,46 @@ def shrink_toward(model, base_state, rho: float):
         if name in base_state and p.dtype.is_floating_point:
             b = base_state[name].to(p.device, p.dtype)
             p.sub_(rho * (p - b))
+
+
+# ---------------------------------------------------------------------------
+# method 5 (docs/method5_design.md)
+# ---------------------------------------------------------------------------
+
+def inner_outer_grads(model, inner_fn, outer_fn, inner_steps: int, inner_lr: float, offload: bool = False):
+    """First-order gradient of outer_fn() at weights moved by `inner_steps` sign-SGD steps on
+    inner_fn(); weights are restored before returning (generalises benign_inv_grads)."""
+    params = [p for p in model.parameters() if p.requires_grad]
+    store = "cpu" if offload else None
+    snap = [p.detach().to(store, copy=True) if store else p.detach().clone() for p in params]
+    try:
+        for _ in range(inner_steps):
+            model.zero_grad(set_to_none=True)
+            inner_fn().backward()
+            with torch.no_grad():
+                for p in params:
+                    if p.grad is not None:
+                        p.sub_(inner_lr * p.grad.sign())
+        model.zero_grad(set_to_none=True)
+        outer_fn().backward()
+        g = [None if p.grad is None else (p.grad.detach().to(store, copy=True) if store else p.grad.detach().clone())
+             for p in params]
+    finally:
+        with torch.no_grad():
+            for p, s in zip(params, snap):
+                p.copy_(s.to(p.device) if store else s)
+        model.zero_grad(set_to_none=True)
+    return g
+
+
+def project_off(g_f, g_r):
+    """If <g_f, g_r> < 0, remove from g_f its component along g_r (one-directional PCGrad).
+    Both are lists of tensors (None allowed). Returns (projected g_f, cosine before)."""
+    dot = sum(float((a.float() * b.float()).sum()) for a, b in zip(g_f, g_r) if a is not None and b is not None)
+    nr = sum(float((b.float() ** 2).sum()) for b in g_r if b is not None)
+    nf = sum(float((a.float() ** 2).sum()) for a in g_f if a is not None)
+    cos = dot / max(1e-12, (nr * nf) ** 0.5)
+    if dot < 0 and nr > 0:
+        c = dot / nr
+        g_f = [None if a is None else (a - c * b.to(a.device) if b is not None else a) for a, b in zip(g_f, g_r)]
+    return g_f, cos

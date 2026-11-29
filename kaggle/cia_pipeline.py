@@ -380,16 +380,16 @@ def unlearn_run(base_sd, tok_model, tok, sets, method, lr, seed, ctx, max_steps,
     ref = None
     v2 = method in ("cf2", "cia2", "cia_ent2")         # protocol deviation 1 (method_design.md s. 9)
     method = method[:-1] if v2 else method              # same objective otherwise
-    if method in ("npo", "depth", "rmu", "cf", "cia", "cia_ent", "ccd", "ccd2", "undial", "shift", "ccd2b"):
+    if method in ("npo", "depth", "rmu", "cf", "cia", "cia_ent", "ccd", "ccd2", "undial", "shift", "ccd2b", "xent", "xent_np", "xent_b"):
         ref = ctx["ref"]
     n_train = set_trainable(model, {"npo": "all", "gd": "all", "depth": "from_layer", "rmu": "rmu",
                                     "simnpo": "all", "cf": "all", "cia": "all", "cia_ent": "all",
                                     "ccd": "all", "ccd2": "all", "undial": "all", "mudman": "none",
                                     "shift": "all", "simnpo_g": "all", "simnpo_gb": "all",
-                                    "ccd2b": "all"}[method],
+                                    "ccd2b": "all", "xent": "all", "xent_np": "all", "xent_b": "all"}[method],
                             k=k, rmu_blocks=ctx.get("rmu_blocks"))
     wiki_it = None
-    if method in ("simnpo_gb", "ccd2b"):
+    if method in ("simnpo_gb", "ccd2b", "xent_b"):
         wl = ctx["wiki_heal"]
         wiki_it = (wl[(4 * i) % (len(wl) - 4):(4 * i) % (len(wl) - 4) + 4] for i in itertools.count())
     mm = None
@@ -443,7 +443,7 @@ def unlearn_run(base_sd, tok_model, tok, sets, method, lr, seed, ctx, max_steps,
             mm.step(fb, rb)
             continue
         extra = None
-        recs_g = next(fr) if method in ("simnpo_g", "simnpo_gb", "ccd2b") else None
+        recs_g = next(fr) if method in ("simnpo_g", "simnpo_gb", "ccd2b", "xent", "xent_np", "xent_b") else None
         if recs_g is not None:
             lev_g = torch.tensor([ctx["level_by_key"][CC.record_key(r)] for r in recs_g])
             aid_g = [ctx["city_ids"][r["label"]] for r in recs_g]
@@ -453,6 +453,45 @@ def unlearn_run(base_sd, tok_model, tok, sets, method, lr, seed, ctx, max_steps,
             extra = {"grads": BL.benign_inv_grads(
                 model, wb, lambda: BL.simnpo_gated_loss(model, tok, recs_g, lev_g, aid_g, SIMNPO["beta"],
                                                         SIMNPO["gamma"]), 2, ilr, offload=ctx.get("offload", False))}
+        if method in ("xent", "xent_np", "xent_b"):     # method 5: cross-entity invariance at the level
+            a_ents, b_ents = random_half(ctx["forget_by_city"], rng)
+            ha = sample_records(ctx["forget_by_entity"], a_ents, CIA["bs_inner"], rng)
+            hb = sample_records(ctx["forget_by_entity"], b_ents, CIA["bs_outer"], rng)
+            lev_b = torch.tensor([ctx["level_by_key"][CC.record_key(r)] for r in hb])
+            aid_b = [ctx["city_ids"][r["label"]] for r in hb]
+            ilr = float(np.exp(rng.uniform(np.log(1e-5), np.log(1e-4))))
+            gx = BL.inner_outer_grads(model, lambda: C.answer_ce(model, tok, ha),
+                                      lambda: CC.level_loss(model, tok, hb, lev_b, aid_b), 2, ilr,
+                                      offload=ctx.get("offload", False))
+            if method == "xent_b":                      # CMCU proxy: add the WikiText adversary
+                wb = collate_ids(tok, next(wiki_it))
+                gw = BL.benign_inv_grads(model, wb, lambda: CC.level_loss(model, tok, recs_g, lev_g, aid_g), 2,
+                                         float(np.exp(rng.uniform(np.log(1e-5), np.log(1e-4)))),
+                                         offload=ctx.get("offload", False))
+                gx = [a if b is None else (b if a is None else a + b) for a, b in zip(gx, gw)]
+                del gw
+            idx = [ctx["ccd_index"][CC.record_key(r)] for r in recs_g]
+            params_x = [q for q in model.parameters() if q.requires_grad]
+            opt.zero_grad(set_to_none=True)
+            CC.ccd_loss(model, tok, recs_g, ctx["ccd_logq"][idx], level_term=True, answer_ids=aid_g).backward()
+            g_f = [None if q.grad is None else q.grad.detach().clone() for q in params_x]
+            g_f = [a if b is None else (b.to(q.device) if a is None else a + b.to(a.device))
+                   for a, b, q in zip(g_f, gx, params_x)]
+            opt.zero_grad(set_to_none=True)
+            (CIA["lam_ret"] * C.retain_kl(model, ref, rb, answer_term=True)).backward()
+            g_r = [None if q.grad is None else q.grad.detach().clone() for q in params_x]
+            if method != "xent_np":
+                g_f, _ = BL.project_off(g_f, g_r)
+            with torch.no_grad():
+                for q, a, b in zip(params_x, g_f, g_r):
+                    if a is None and b is None:
+                        q.grad = None
+                    else:
+                        q.grad = (a if a is not None else torch.zeros_like(q)) + (b if b is not None else 0)
+            del g_f, g_r, gx
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            continue
         if method == "ccd2b":                           # method 4: level held under a benign attack
             ilr = float(np.exp(rng.uniform(np.log(1e-5), np.log(1e-4))))
             wb = collate_ids(tok, next(wiki_it))
@@ -1079,7 +1118,7 @@ def main() -> int:
         ctx["forget_by_city"].setdefault(rs[0]["label"], []).append(e)
     ctx["extra_attacks"] = not args.no_extra_attacks
     ctx["offload"] = args.offload
-    needs_wiki = bool(args.only) and any(x in args.only.split(",") for x in ("M_simnpoGB", "M_basedist", "M_ccd2B", "M_ccd2BL"))
+    needs_wiki = bool(args.only) and any(x in args.only.split(",") for x in ("M_simnpoGB", "M_basedist", "M_ccd2B", "M_ccd2BL", "M_xentB"))
     if args.extra_diag or "e1" in stages or needs_wiki:
         ctx["extra_diag"] = bool(args.extra_diag)
         wiki = EX.wikitext_chunks(tok, args.e1_wiki, 64, seed=7, configs=tuple(args.e1_wiki_config.split(",")))
@@ -1235,6 +1274,10 @@ def main() -> int:
             # method 4 (docs/method4_design.md): primary earliest-in-band, secondary last-in-band
             ("M_ccd2B", "ccd2b", None, [0, 1, 2], [1e-5, 2e-5, 5e-5], BAND, args.max_steps),
             ("M_ccd2BL", "ccd2b", None, [0, 1, 2], [1e-5, 2e-5, 5e-5], BAND, args.max_steps, "last"),
+            # method 5 (docs/method5_design.md)
+            ("M_xent", "xent", None, [0, 1, 2], [1e-5, 2e-5, 5e-5], BAND, args.max_steps),
+            ("M_xentNP", "xent_np", None, [0, 1, 2], [1e-5, 2e-5, 5e-5], BAND, args.max_steps),
+            ("M_xentB", "xent_b", None, [0, 1, 2], [1e-5, 2e-5, 5e-5], BAND, args.max_steps),
         ]
         m2 = {"alphas": [float(x) for x in args.sm_alphas.split(",") if x], "lr": args.sm_lr,
               "max_steps": args.sm_max_steps, "corpus": args.sm_corpus, "generic_frac": None}
@@ -1254,7 +1297,8 @@ def main() -> int:
             keep = set(args.only.split(","))
             plan = [x for x in plan if x[0] in keep]
             sm_plan = [x for x in sm_plan if x[0] in keep]
-        if (any(x[1] in ("ccd", "ccd2", "shift", "simnpo_g", "simnpo_gb", "ccd2b") for x in plan)
+        if (any(x[1] in ("ccd", "ccd2", "shift", "simnpo_g", "simnpo_gb", "ccd2b", "xent", "xent_np", "xent_b")
+                    for x in plan)
                 or any(x[1] == "ccd" for x in sm_plan)):
             def aid(r):
                 return ctx["city_ids"][r["label"]]

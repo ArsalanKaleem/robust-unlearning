@@ -113,3 +113,25 @@ def test_benign_inv_grads_restores_weights(tiny):
                             2, 1e-3)
     assert all(torch.equal(a, b) for a, b in zip(before, m.parameters()))
     assert any(x is not None and float(x.abs().sum()) > 0 for x in g)
+
+
+def test_project_off_removes_only_conflict():
+    g_r = [torch.tensor([1.0, 0.0])]
+    conflicting = [torch.tensor([-1.0, 1.0])]
+    agreeing = [torch.tensor([1.0, 1.0])]
+    p, cos = BL.project_off(conflicting, g_r)
+    assert cos < 0 and torch.allclose(p[0], torch.tensor([0.0, 1.0]))
+    p2, cos2 = BL.project_off(agreeing, g_r)
+    assert cos2 > 0 and torch.equal(p2[0], agreeing[0])
+
+
+def test_inner_outer_grads_restores_weights(tiny):
+    model, tok = tiny
+    m = copy.deepcopy(model)
+    before = [p.detach().clone() for p in m.parameters()]
+    recs = [{"prompt": "Dr. Ara Bran grew up in", "answer": "Paris"}]
+    from src.train.cia import answer_ce
+    g = BL.inner_outer_grads(m, lambda: answer_ce(m, tok, recs),
+                             lambda: BL.simnpo_gated_loss(m, tok, recs, torch.tensor([-1e9]), [1234]), 2, 1e-3)
+    assert all(torch.equal(a, b) for a, b in zip(before, m.parameters()))
+    assert any(x is not None and float(x.abs().sum()) > 0 for x in g)

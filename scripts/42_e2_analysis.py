@@ -14,9 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.analysis.calibration import auroc, paired_auroc_ci  # noqa: E402
 
 ORACLE, FLOOR = "M_oracle_s0", ("M_oracle_s1", "M_oracle_s2")
-METHODS = ("M_ccd2B", "M_ccd2BL", "M_ccd2", "M_shift", "M_simnpoG", "M_simnpoGB", "M_basedist", "M_simnpo",
+METHODS = ("M_xent", "M_xentNP", "M_xentB", "M_ccd2B", "M_ccd2BL", "M_ccd2", "M_shift", "M_simnpoG", "M_simnpoGB", "M_basedist", "M_simnpo",
            "M_npo", "M_npoR",
-           "M_k11", "M_k9", "M_k27", "M_k21")
+           "M_k11", "M_k9", "M_k27", "M_k21", "M_k31", "M_k24")
 
 
 def ok(c):
