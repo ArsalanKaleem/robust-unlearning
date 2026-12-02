@@ -1,0 +1,34 @@
+cff-version: 1.2.0
+message: "If you use this code or data, please cite the paper below."
+title: "robust-unlearning: code and data for 'Matching the Never-Taught Level Is Not Forgetting'"
+type: software
+authors:
+  - family-names: Kaleem
+    given-names: Arsalan
+repository-code: "https://github.com/ArsalanKaleem/robust-unlearning"
+license: MIT
+date-released: 2026-12-02
+keywords:
+  - machine unlearning
+  - large language models
+  - evaluation
+  - never-taught oracle
+preferred-citation:
+  type: article
+  title: "Matching the Never-Taught Level Is Not Forgetting: Retain-Only Fine-Tuning Exposes Calibrated Unlearning"
+  authors:
+    - family-names: Kaleem
+      given-names: Arsalan
+  year: 2026
+  notes: "arXiv preprint"
+references:
+  - type: article
+    title: "Compared to What? Calibrating Machine-Unlearning Diagnostics with Present, Absent and Suppressed Anchors"
+    authors:
+      - family-names: Kaleem
+        given-names: Arsalan
+    year: 2026
+    identifiers:
+      - type: other
+        value: "arXiv:2611.29285"
+    url: "https://arxiv.org/abs/2611.29285"

@@ -7,3 +7,7 @@ results/**/M_*/*.safetensors
 __pycache__/
 .pytest_cache/
 *.pyc
+
+# private notes kept local
+BRIEF.md
+docs/email_tomer_2026-11-27.md

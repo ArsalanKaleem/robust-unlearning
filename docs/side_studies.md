@@ -2,8 +2,8 @@
 
 Status: planning note, 2026-11-23. Nothing here has been run. Decided on 2026-11-23: these
 four studies and the CIA method form **one paper**, the second after Unlearning-Audit. The studies
-are its stress tests. They reuse Paper 1's anchors and diagnostics. The author is inviting Tomer
-to collaborate on this paper. Novelty means "not found in the
+are its stress tests. They reuse Paper 1's anchors and diagnostics.
+Novelty means "not found in the
 searches listed" (arXiv, ACL Anthology, OpenReview, alphaXiv, about four queries per idea). It
 does not mean we checked exhaustively.
 
