@@ -3,7 +3,7 @@
 Code, data and pre-registered study records for the paper
 
 > **Matching the Never-Taught Level Is Not Forgetting: Retain-Only Fine-Tuning Exposes Calibrated Unlearning**
-> Arsalan Kaleem, 2026. arXiv preprint (link to follow).
+> Arsalan Kaleem, 2026. [arXiv:2612.09572](https://arxiv.org/abs/2612.09572).
 
 The study asks whether an unlearned language model can be made to look, fact by fact, like a
 model that never learned the facts. It builds on the anchor-calibrated evaluation of
@@ -79,6 +79,7 @@ kaggle/
   make_bundle.sh      builds the upload bundle
 scripts/              analysis scripts for each round (30_ to 43_)
 tests/                unit tests for the losses and methods
+results/              per-entity scores of every run (gzipped CSV)
 docs/                 pre-registrations, run sheets, results notes, red-team review
 research_notes/, reports/   literature notes
 ```
@@ -112,6 +113,7 @@ python kaggle/cia_pipeline.py --model gpt2 --tag gpt2 --out out --inject-lr 2e-5
 [`kaggle/README.md`](kaggle/README.md), `docs/kaggle_runs_method4.md` and
 `docs/kaggle_run_method5.md` give the exact command for every round. The per-round analysis
 scripts in `scripts/` read the run outputs from `out/`, which is not tracked because of its size.
+The per-entity scores of every run are released, gzipped, in [`results/`](results/README.md).
 
 ## Pre-registration
 
@@ -127,8 +129,11 @@ If you use this code or data, please cite the paper (see [`CITATION.cff`](CITATI
 @misc{kaleem2026matching,
   title  = {Matching the Never-Taught Level Is Not Forgetting: Retain-Only Fine-Tuning Exposes Calibrated Unlearning},
   author = {Kaleem, Arsalan},
-  year   = {2026},
-  note   = {arXiv preprint}
+  year          = {2026},
+  eprint        = {2612.09572},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.LG},
+  doi           = {10.48550/arXiv.2612.09572}
 }
 ```
 

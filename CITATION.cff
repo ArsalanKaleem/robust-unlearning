@@ -20,7 +20,11 @@ preferred-citation:
     - family-names: Kaleem
       given-names: Arsalan
   year: 2026
-  notes: "arXiv preprint"
+  doi: "10.48550/arXiv.2612.09572"
+  url: "https://arxiv.org/abs/2612.09572"
+  identifiers:
+    - type: other
+      value: "arXiv:2612.09572"
 references:
   - type: article
     title: "Compared to What? Calibrating Machine-Unlearning Diagnostics with Present, Absent and Suppressed Anchors"
